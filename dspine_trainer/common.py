@@ -8,8 +8,6 @@ import torch
 from huggingface_hub import hf_hub_download
 from safetensors import safe_open
 from safetensors.torch import load_file
-from specforge.algorithms.dspine.model import OnlineDSpineModel
-from specforge.modeling.draft.dspine import DSpineDraftModel
 from transformers import AutoConfig, AutoTokenizer
 
 
@@ -19,46 +17,100 @@ def load_config(path):
 
 
 def tokenizer(cfg):
-    return AutoTokenizer.from_pretrained(cfg["target"]["repo"], revision=cfg["target"]["revision"])
+    t = cfg["target"]
+    if os.path.isdir(t["repo"]):
+        return AutoTokenizer.from_pretrained(t["repo"])
+    return AutoTokenizer.from_pretrained(t["repo"], revision=t.get("revision"))
+
+
+def _resolve_marker(tok, marker):
+    """Resolve a role marker (single special token or multi-token string/list) to a non-empty tuple of token ids."""
+    if isinstance(marker, list):
+        ids = []
+        for piece in marker:
+            ids.extend(_resolve_marker(tok, piece))
+        if not ids:
+            raise ValueError(f"empty token marker: {marker!r}")
+        return tuple(ids)
+    single = tok.convert_tokens_to_ids(marker)
+    if isinstance(single, int) and single >= 0:
+        return (single,)
+    encoded = tok.encode(marker, add_special_tokens=False)
+    if not encoded:
+        raise ValueError(f"token marker produced no ids in the target tokenizer: {marker!r}")
+    return tuple(int(i) for i in encoded)
 
 
 def token_ids(cfg):
-    """Return (assistant id, set of ids that end an assistant span)."""
+    """Return (assistant id or tuple of ids, set of ids that end an assistant span)."""
     tok = tokenizer(cfg)
-    ids = {t: tok.convert_tokens_to_ids(t) for t in [cfg["tokens"]["assistant"], *cfg["tokens"]["end_of_assistant"]]}
-    missing = [t for t, i in ids.items() if i is None or i < 0]
+    assistant_seq = _resolve_marker(tok, cfg["tokens"]["assistant"])
+    assistant = assistant_seq[0] if len(assistant_seq) == 1 else assistant_seq
+    ends = set()
+    missing = []
+    for t in cfg["tokens"]["end_of_assistant"]:
+        tid = tok.convert_tokens_to_ids(t)
+        if tid is None or (isinstance(tid, int) and tid < 0):
+            missing.append(t)
+        else:
+            ends.add(int(tid))
     if missing:
         raise ValueError(f"tokens not found in the target tokenizer: {missing}")
-    return ids[cfg["tokens"]["assistant"]], {ids[t] for t in cfg["tokens"]["end_of_assistant"]}
+    return assistant, ends
 
 
 def supervised_mask(tokens, assistant, ends):
-    """1 for tokens inside assistant turns, 0 elsewhere. The assistant role token itself is not supervised."""
-    mask, on = [], False
-    for t in tokens:
-        if t == assistant:
+    """1 for tokens inside assistant turns, 0 elsewhere. Assistant role-marker tokens are not supervised.
+
+    `assistant` may be either a single token id (int) or a multi-token sequence (tuple/list of ints, e.g. ChatML
+    `<|im_start|>assistant\\n`).
+    """
+    seq = (assistant,) if isinstance(assistant, int) else tuple(assistant)
+    k = len(seq)
+    n = len(tokens)
+    mask, on, i = [], False, 0
+    while i < n:
+        if k > 0 and i + k <= n and tuple(tokens[i : i + k]) == seq:
             on = True
-            mask.append(0)
+            mask.extend([0] * k)
+            i += k
             continue
-        if t in ends:
+        if tokens[i] in ends:
             on = False
         mask.append(1 if on else 0)
+        i += 1
     return mask
 
 
 def draft_model(cfg, device, dtype=torch.bfloat16):
+    from specforge.modeling.draft.dspine import DSpineDraftModel
+
     values = {k: v for k, v in cfg["draft"].items() if k != "architectures"}
     config = AutoConfig.for_model(**values)
     config.architectures = ["DSpineDraftModel"]
     return DSpineDraftModel(config).to(device, dtype=dtype)
 
 
+def _resolve_file(target, filename):
+    repo = target["repo"]
+    if os.path.isdir(repo):
+        path = os.path.join(repo, filename)
+        if not os.path.isfile(path):
+            raise FileNotFoundError(path)
+        return path
+    return hf_hub_download(repo, filename, revision=target.get("revision"))
+
+
 def target_tensor(cfg, key):
     t = cfg["target"]
-    index = hf_hub_download(t["repo"], "model.safetensors.index.json", revision=t["revision"])
-    with open(index) as f:
-        name = json.load(f)["weight_map"][key]
-    with safe_open(hf_hub_download(t["repo"], name, revision=t["revision"]), "pt") as f:
+    try:
+        index = _resolve_file(t, "model.safetensors.index.json")
+        with open(index) as f:
+            weight_map = json.load(f)["weight_map"]
+        shard = _resolve_file(t, weight_map[key])
+    except Exception:
+        shard = _resolve_file(t, "model.safetensors")
+    with safe_open(shard, "pt") as f:
         return f.get_tensor(key)
 
 
@@ -74,6 +126,8 @@ def target_modules(cfg, device, dtype=torch.bfloat16):
 
 
 def online_model(cfg, draft, head, embed, anchors):
+    from specforge.algorithms.dspine.model import OnlineDSpineModel
+
     return OnlineDSpineModel(
         draft_model=draft,
         target_lm_head=head,

@@ -110,8 +110,20 @@ license. For example, `incoai/GLM-5.3-Flash-DFlash2` is CC BY-NC-ND, so a drafte
 
 ## Using another target
 
-Copy `configs/glm-5.3-flash.json` and change the target repo and revision, weight names, role tokens, vocabulary size, hidden size, layer count,
-mask token and `target_layer_ids`. Your capture must save those same layers. Only GLM-5.3-Flash has been tested.
+Two target configs are included:
+
+- `configs/glm-5.3-flash.json` — GLM-5.3-Flash (single-token `<|assistant|>` marker, TensorFold capture).
+- `configs/qwen3-4b.json` — `Qwen/Qwen3-4B` (multi-token ChatML `<|im_start|>assistant\n` marker, tied `embed_tokens`/`lm_head`, single-GPU `capture/hf_capture.py`, end-to-end capture/train/evaluate verified on RTX 5090).
+
+To add another target, copy the closest config and update the target repo and revision, weight names, role tokens (single special token or multi-token ChatML header), vocabulary size, hidden size, layer count, mask token and `target_layer_ids`. Your capture must save those same layers.
+
+```bash
+# Non-GLM quick start (Qwen3-4B on a single 24–32 GB GPU)
+python -m dspine_trainer.prep --config configs/qwen3-4b.json --source mlabonne/open-perfectblend --tokens 1000000 --out data/qwen3.jsonl
+python capture/hf_capture.py --config configs/qwen3-4b.json --data data/qwen3.jsonl --out shards_qwen3
+python -m dspine_trainer.train --config configs/qwen3-4b.json --data shards_qwen3 --out runs/qwen3
+python -m dspine_trainer.evaluate --config configs/qwen3-4b.json --data shards_qwen3 --ckpt runs/qwen3/model-003000.safetensors
+```
 
 ## License
 

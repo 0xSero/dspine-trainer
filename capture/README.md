@@ -16,6 +16,18 @@ One `.safetensors` file per sequence, with any file name, anywhere under `--data
 For GLM-5.3-Flash a token costs 48 KiB, so 13M tokens take about 620 GB. Any server that can write this format works. SpecForge's SGLang
 capture plugin may be a starting point, but it writes its own format and we have not tried adapting it.
 
+## Hugging Face Transformers capture (any single-GPU target)
+
+`hf_capture.py` captures shards directly from any Hugging Face causal LM without TensorFold, tapping
+`outputs.hidden_states[layer_id + 1]` for every `layer_id` in `draft.dflash_config.target_layer_ids` (matching
+SpecForge's `extract_context_feature` convention) and `outputs.hidden_states[-1]` as `target_last_hidden_states`:
+
+```bash
+python capture/hf_capture.py --config configs/qwen3-4b.json --data data/train.jsonl --out shards --offset-file data/offset
+```
+
+Pass `--model-path /local/dir` to load a local checkpoint offline, or `--max-seqs N` for a quick smoke capture.
+
 ## TensorFold patch
 
 `tensorfold/patch_decode.py` adds capture to TensorFold's GLM prefill. It was written against a TensorFold GLM build based on `bf5f945` and stops
